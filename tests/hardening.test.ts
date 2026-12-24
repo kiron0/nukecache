@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   chmod,
   lstat,
@@ -31,6 +32,7 @@ import { formatResult, formatTarget, printable } from "../src/output";
 import {
   findActiveTools,
   findLaunchers,
+  listToolProcesses,
   matchTools,
   parseLinuxParent,
   parsePosixProcesses,
@@ -396,6 +398,27 @@ describe("running tools", () => {
       parseWorkingDirectories("p12\nfcwd\nn/a b\np13\nfcwd\nn/caf\\xc3\n"),
     ).toEqual(new Map([[12, "/a b"]]));
   });
+
+  it("finds a tool that is really running in the project", async () => {
+    const root = await project();
+    const tool = spawn(
+      process.execPath,
+      ["-e", "setTimeout(() => {}, 60000)", "vite"],
+      { cwd: root, stdio: "ignore" },
+    );
+    try {
+      await once(tool, "spawn");
+      const processes = await listToolProcesses();
+      expect(processes.map(({ pid }) => pid)).toContain(tool.pid);
+      const own = processes.filter(({ pid }) => pid === tool.pid);
+      expect((await findActiveTools(own, root)).get("vite")?.pid).toBe(
+        tool.pid,
+      );
+    } finally {
+      tool.kill();
+      await once(tool, "exit");
+    }
+  }, 30_000);
 
   it("leaves out the processes that launched nukecache", () => {
     const processes = [

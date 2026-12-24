@@ -32,7 +32,7 @@ Fixes:
 
 Performance and maintenance:
 
-- Scan a limited number of projects at once during `sweep` and list processes once per run.
+- Scan a limited number of projects at once during `sweep` and list processes once per run, while cache sizes are measured.
 - Skip the search for `.tsbuildinfo` files when run from the home folder.
 - Wait 30 minutes after a failed update check, and skip automatic checks in CI.
 - Require Node.js 20.12 or newer, as `@clack/prompts` already did.

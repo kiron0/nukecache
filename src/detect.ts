@@ -96,22 +96,34 @@ export async function detectCaches(
       .filter(({ candidate: item }) => item.scope === "project")
       .map(({ absolutePath }) => absolutePath),
   );
-  const { activeTools, warnings: processWarnings } =
-    merged.length === 0
-      ? { activeTools: new Map<string, ToolProcess>(), warnings: [] }
-      : await detectActiveTools(context.root, options.processes);
-  const targets = (
-    await Promise.all(
-      merged.map((item) =>
-        enrichTarget(
-          context,
-          item,
-          trackedPaths.has(item.absolutePath),
-          item.tools.flatMap((tool) => activeTools.get(tool) ?? [])[0],
-        ),
+  const [measured, { activeTools, warnings: processWarnings }] =
+    await Promise.all([
+      Promise.all(
+        merged.map(async (item) => ({
+          tools: item.tools,
+          target: await enrichTarget(
+            context,
+            item,
+            trackedPaths.has(item.absolutePath),
+          ),
+        })),
       ),
-    )
-  ).filter((target): target is CacheTarget => target !== undefined);
+      merged.length === 0
+        ? { activeTools: new Map<string, ToolProcess>(), warnings: [] }
+        : detectActiveTools(context.root, options.processes),
+    ]);
+  const targets = measured.flatMap(({ tools, target }) => {
+    if (!target) return [];
+    const active = tools.flatMap((tool) => activeTools.get(tool) ?? [])[0];
+    return active
+      ? [
+          {
+            ...target,
+            activeProcess: { pid: active.pid, command: active.command },
+          },
+        ]
+      : [target];
+  });
   targets.sort(
     (left, right) =>
       right.size - left.size || left.path.localeCompare(right.path),
@@ -239,7 +251,6 @@ async function enrichTarget(
   context: ProjectContext,
   { candidate: item, absolutePath }: MergedCandidate,
   trackedByGit: boolean,
-  activeProcess: ToolProcess | undefined,
 ): Promise<CacheTarget | undefined> {
   try {
     const [measurement, details, unsafeReason] = await Promise.all([
@@ -258,14 +269,6 @@ async function enrichTarget(
       trackedByGit,
       symlink: details.isSymbolicLink(),
       exists: true,
-      ...(activeProcess
-        ? {
-            activeProcess: {
-              pid: activeProcess.pid,
-              command: activeProcess.command,
-            },
-          }
-        : {}),
       ...(unsafeReason ? { unsafeReason } : {}),
     };
   } catch (error) {
