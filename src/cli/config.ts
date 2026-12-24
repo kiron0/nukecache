@@ -20,8 +20,8 @@ import {
   saveConfig,
   validateConfig,
 } from "../project/config";
-import { pathExists } from "../detectors/helpers";
-import { printThanks } from "../output";
+import { pathExists } from "../filesystem/exists";
+import { printable, printThanks } from "../output";
 import type { NukecacheConfig } from "../types";
 import type { CliArgs } from "./args";
 
@@ -227,7 +227,9 @@ function renderConfigLines(result: ConfigCommandResult): string[] {
     lines.push("");
     for (const definition of config.custom) {
       lines.push(
-        `  ${definition.name} · ${definition.paths.join(", ")} · ${definition.safety ?? "safe"}`,
+        printable(
+          `  ${definition.name} · ${definition.paths.join(", ")} · ${definition.safety ?? "safe"}`,
+        ),
       );
     }
   }
@@ -521,6 +523,7 @@ function configArgs(
     ignore: [],
     json: false,
     noUpdateCheck: false,
+    orphaned: false,
     project: false,
     safe: false,
     version: false,
@@ -623,7 +626,7 @@ function parseConfigValue(key: ConfigKey, source: string): unknown {
 }
 
 function formatValues(values: string[]): string {
-  return values.length === 0 ? "none" : values.join(", ");
+  return values.length === 0 ? "none" : printable(values.join(", "));
 }
 
 export async function resolveConfigCollision(

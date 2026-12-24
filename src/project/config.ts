@@ -1,5 +1,12 @@
 import { existsSync } from "node:fs";
-import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import {
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { basename, resolve } from "node:path";
 
@@ -72,12 +79,14 @@ export async function saveConfig(
   };
   validateConfig(payload);
   const path = configPath(root);
-  const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  await writeFile(temporaryPath, `${JSON.stringify(payload, null, 2)}\n`, {
-    mode: 0o600,
-  });
+  const destination = await realpath(path).catch(() => path);
+  const existing = await stat(destination).catch(() => undefined);
+  const temporaryPath = `${destination}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    await rename(temporaryPath, path);
+    await writeFile(temporaryPath, `${JSON.stringify(payload, null, 2)}\n`, {
+      mode: existing ? existing.mode & 0o777 : 0o644,
+    });
+    await rename(temporaryPath, destination);
   } finally {
     await rm(temporaryPath, { force: true });
   }

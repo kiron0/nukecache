@@ -1,20 +1,13 @@
-import { lstat, readdir } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 
 import { mapWithConcurrency } from "../filesystem/concurrency";
+import { isInaccessibleError, pathExists } from "../filesystem/exists";
 import type { CacheCandidate, CacheSafety, ProjectContext } from "../types";
 
 const DIRECTORY_CONCURRENCY = 32;
 
-export async function pathExists(path: string): Promise<boolean> {
-  try {
-    await lstat(path);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
-  }
-}
+export { pathExists };
 
 export function candidate(
   id: string,
@@ -53,11 +46,18 @@ export async function existingCandidates(
 }
 
 const SKIP_DIRECTORIES = new Set([
+  ".angular",
   ".cache",
   ".git",
   ".next",
+  ".nuxt",
+  ".nx",
+  ".parcel-cache",
+  ".pnpm-store",
   ".turbo",
   ".vite",
+  ".yarn",
+  "bower_components",
   "coverage",
   "node_modules",
 ]);
@@ -65,6 +65,7 @@ const SKIP_DIRECTORIES = new Set([
 export async function findFiles(
   root: string,
   predicate: (name: string) => boolean,
+  excludedDirectories: ReadonlySet<string> = new Set(),
 ): Promise<string[]> {
   const found: string[] = [];
   let directories = [root];
@@ -76,12 +77,21 @@ export async function findFiles(
       async (directory) => {
         try {
           const entries = await readdir(directory, { withFileTypes: true });
+          if (
+            directory !== root &&
+            entries.some((entry) => entry.name === ".git")
+          ) {
+            return [];
+          }
           const children: string[] = [];
           for (const entry of entries) {
             if (entry.isSymbolicLink()) continue;
             const absolutePath = join(directory, entry.name);
             if (entry.isDirectory()) {
-              if (!SKIP_DIRECTORIES.has(entry.name))
+              if (
+                !SKIP_DIRECTORIES.has(entry.name) &&
+                !excludedDirectories.has(absolutePath)
+              )
                 children.push(absolutePath);
             } else if (entry.isFile() && predicate(entry.name)) {
               found.push(relative(root, absolutePath).split(sep).join("/"));
@@ -89,10 +99,7 @@ export async function findFiles(
           }
           return children;
         } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code === "EACCES" || code === "EPERM" || code === "ENOENT") {
-            return [];
-          }
+          if (isInaccessibleError(error)) return [];
           throw error;
         }
       },

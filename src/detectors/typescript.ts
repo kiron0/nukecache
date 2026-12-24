@@ -1,3 +1,6 @@
+import { homedir } from "node:os";
+import { parse, resolve } from "node:path";
+
 import type { CacheDetector } from "../types";
 import { candidate, findFiles, slug } from "./helpers";
 
@@ -5,8 +8,11 @@ export const typescriptDetector: CacheDetector = {
   id: "typescript",
   name: "TypeScript",
   async detect(context) {
-    const paths = await findFiles(context.root, (name) =>
-      name.endsWith(".tsbuildinfo"),
+    if (isMachineWideRoot(context.root)) return [];
+    const paths = await findFiles(
+      context.root,
+      (name) => name.endsWith(".tsbuildinfo"),
+      context.nestedRoots,
     );
     return paths.map((path) =>
       candidate(
@@ -20,3 +26,8 @@ export const typescriptDetector: CacheDetector = {
     );
   },
 };
+
+function isMachineWideRoot(root: string): boolean {
+  const path = resolve(root);
+  return path === resolve(homedir()) || path === parse(path).root;
+}

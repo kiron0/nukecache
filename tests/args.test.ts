@@ -16,6 +16,7 @@ describe("parseCliArgs", () => {
       ignore: [],
       json: false,
       noUpdateCheck: false,
+      orphaned: false,
       project: false,
       safe: false,
       version: false,

@@ -1,19 +1,32 @@
 import { lstat } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 
+import {
+  applyIgnoreRules,
+  mergeOverlaps,
+  type MergedCandidate,
+} from "./cleanup/overlaps";
 import { builtInDetectors } from "./detectors";
-import { candidate, pathExists, slug } from "./detectors/helpers";
+import { candidate, slug } from "./detectors/helpers";
 import { detectPackageManagerCaches } from "./detectors/package-managers";
-import { calculateSize } from "./filesystem/size";
+import { isInaccessibleError, pathExists } from "./filesystem/exists";
+import { isStrictlyWithin } from "./filesystem/paths";
+import { assertSafeProjectTarget } from "./filesystem/safety";
+import { measurePath } from "./filesystem/size";
+import {
+  findActiveTools,
+  listToolProcesses,
+  type ToolProcess,
+} from "./process/active";
 import { loadConfig } from "./project/config";
 import { findTrackedByGit } from "./project/git";
 import { detectPackageManagers } from "./project/package-manager";
 import { createProjectContext } from "./project/root";
-import { getActiveToolProcesses } from "./process/active";
 import type {
   CacheCandidate,
   CacheTarget,
   CustomCacheDefinition,
+  DetectionWarning,
   DetectOptions,
   ProjectContext,
   DetectionResult,
@@ -24,7 +37,10 @@ export type { DetectionResult } from "./types";
 export async function detectCaches(
   options: DetectOptions = {},
 ): Promise<DetectionResult> {
-  const context = await createProjectContext(options.cwd);
+  const context: ProjectContext = {
+    ...(await createProjectContext(options.cwd)),
+    ...(options.nestedRoots ? { nestedRoots: options.nestedRoots } : {}),
+  };
   const config = options.config ?? (await loadConfig(context.root));
   const scope =
     options.scope ??
@@ -57,46 +73,45 @@ export async function detectCaches(
     ...(config.ignore ?? []),
     ...(options.ignore ?? []),
   ]);
-  const filtered = removeOverlaps(
-    [...detected, ...custom, ...packageManagerDetection.candidates].filter(
-      (target) => {
-        const scopeIncluded = scope === "all" || target.scope === scope;
-        return (
-          scopeIncluded &&
-          !ignored.has(target.id) &&
-          !ignored.has(target.tool) &&
-          !ignored.has(target.path)
-        );
-      },
-    ),
-    context.root,
+  const located = [
+    ...detected,
+    ...custom,
+    ...packageManagerDetection.candidates,
+  ]
+    .filter((item) => scope === "all" || item.scope === scope)
+    .map((item) => ({
+      candidate: item,
+      absolutePath: absoluteCandidatePath(context.root, item),
+    }));
+  const { kept, warnings: ignoreWarnings } = applyIgnoreRules(
+    located,
+    ignored,
+    await existingIgnoredPaths(context.root, ignored),
   );
+  const merged = mergeOverlaps(kept);
 
-  const projectPaths = filtered
-    .filter((target) => target.scope === "project")
-    .map((target) => absoluteCandidatePath(context.root, target));
-  const trackedPaths = await findTrackedByGit(context.root, projectPaths);
-  const enriched = await Promise.all(
-    filtered.map((target) =>
-      enrichTarget(
-        context,
-        target,
-        trackedPaths.has(absoluteCandidatePath(context.root, target)),
-      ),
-    ),
+  const trackedPaths = await findTrackedByGit(
+    context.root,
+    merged
+      .filter(({ candidate: item }) => item.scope === "project")
+      .map(({ absolutePath }) => absolutePath),
   );
-  const activeProcesses = await getActiveToolProcesses();
-  const targets = enriched
-    .filter((target): target is CacheTarget => target !== undefined)
-    .map((target) => {
-      const active = activeProcesses.get(target.tool);
-      return active
-        ? {
-            ...target,
-            activeProcess: { pid: active.pid, command: active.command },
-          }
-        : target;
-    });
+  const { activeTools, warnings: processWarnings } =
+    merged.length === 0
+      ? { activeTools: new Map<string, ToolProcess>(), warnings: [] }
+      : await detectActiveTools(context.root, options.processes);
+  const targets = (
+    await Promise.all(
+      merged.map((item) =>
+        enrichTarget(
+          context,
+          item,
+          trackedPaths.has(item.absolutePath),
+          item.tools.flatMap((tool) => activeTools.get(tool) ?? [])[0],
+        ),
+      ),
+    )
+  ).filter((target): target is CacheTarget => target !== undefined);
   targets.sort(
     (left, right) =>
       right.size - left.size || left.path.localeCompare(right.path),
@@ -106,10 +121,54 @@ export async function detectCaches(
     config,
     targets,
     packageManagers,
-    warnings: packageManagerDetection.warnings.filter(
-      (warning) => !ignored.has(warning.tool),
-    ),
+    warnings: [
+      ...packageManagerDetection.warnings.filter(
+        (warning) => !ignored.has(warning.tool),
+      ),
+      ...ignoreWarnings,
+      ...processWarnings,
+    ],
   };
+}
+
+async function detectActiveTools(
+  root: string,
+  processes?: readonly ToolProcess[],
+): Promise<{
+  activeTools: Map<string, ToolProcess>;
+  warnings: DetectionWarning[];
+}> {
+  try {
+    return {
+      activeTools: await findActiveTools(
+        processes ?? (await listToolProcesses()),
+        root,
+      ),
+      warnings: [],
+    };
+  } catch {
+    return {
+      activeTools: new Map(),
+      warnings: [
+        {
+          tool: "processes",
+          message:
+            "Running tools could not be checked, so caches in use are not detected",
+        },
+      ],
+    };
+  }
+}
+
+async function existingIgnoredPaths(
+  root: string,
+  ignored: ReadonlySet<string>,
+): Promise<string[]> {
+  const paths = [...ignored]
+    .map((entry) => resolve(root, entry))
+    .filter((path) => isStrictlyWithin(root, path));
+  const checks = await Promise.all(paths.map(pathExists));
+  return paths.filter((_, index) => checks[index]);
 }
 
 async function detectCustomCaches(
@@ -161,13 +220,7 @@ function resolveCandidatePath(root: string, path: string): string {
   if (isAbsolute(path))
     throw new Error(`Cache path must be project-relative: ${path}`);
   const absolutePath = resolve(root, path);
-  const projectRelative = relative(root, absolutePath);
-  if (
-    projectRelative === "" ||
-    projectRelative === ".." ||
-    projectRelative.startsWith(`..${sep}`) ||
-    isAbsolute(projectRelative)
-  ) {
+  if (!isStrictlyWithin(root, absolutePath)) {
     throw new Error(`Cache path escapes project boundary: ${path}`);
   }
   return absolutePath;
@@ -182,70 +235,54 @@ function absoluteCandidatePath(root: string, target: CacheCandidate): string {
   return resolve(target.path);
 }
 
-function removeOverlaps(
-  candidates: CacheCandidate[],
-  root: string,
-): CacheCandidate[] {
-  const sorted = [...candidates].sort(
-    (left, right) =>
-      left.path.length - right.path.length ||
-      left.path.localeCompare(right.path),
-  );
-  const accepted: Array<CacheCandidate & { absolutePath: string }> = [];
-
-  for (const item of sorted) {
-    const absolutePath = absoluteCandidatePath(root, item);
-    const duplicateOrChild = accepted.some((parent) => {
-      const childPath = relative(parent.absolutePath, absolutePath);
-      return (
-        childPath === "" ||
-        (childPath !== ".." &&
-          !childPath.startsWith(`..${sep}`) &&
-          !isAbsolute(childPath))
-      );
-    });
-    if (!duplicateOrChild) accepted.push({ ...item, absolutePath });
-  }
-
-  return accepted.map((item) => ({
-    id: item.id,
-    name: item.name,
-    path: item.path,
-    scope: item.scope,
-    safety: item.safety,
-    tool: item.tool,
-    description: item.description,
-    consequences: item.consequences,
-    ...(item.cleanup ? { cleanup: item.cleanup } : {}),
-  }));
-}
-
 async function enrichTarget(
   context: ProjectContext,
-  target: CacheCandidate,
+  { candidate: item, absolutePath }: MergedCandidate,
   trackedByGit: boolean,
+  activeProcess: ToolProcess | undefined,
 ): Promise<CacheTarget | undefined> {
-  const absolutePath = absoluteCandidatePath(context.root, target);
-  let size: number;
-  let details: Awaited<ReturnType<typeof lstat>>;
   try {
-    [size, details] = await Promise.all([
-      calculateSize(absolutePath),
+    const [measurement, details, unsafeReason] = await Promise.all([
+      measurePath(absolutePath),
       lstat(absolutePath),
+      item.scope === "project"
+        ? findUnsafeReason(context.root, absolutePath)
+        : undefined,
     ]);
+    return {
+      ...item,
+      absolutePath,
+      createdAt: details.birthtimeMs || details.ctimeMs,
+      size: measurement.size,
+      modifiedAt: measurement.modifiedAt,
+      trackedByGit,
+      symlink: details.isSymbolicLink(),
+      exists: true,
+      ...(activeProcess
+        ? {
+            activeProcess: {
+              pid: activeProcess.pid,
+              command: activeProcess.command,
+            },
+          }
+        : {}),
+      ...(unsafeReason ? { unsafeReason } : {}),
+    };
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if (isInaccessibleError(error)) return undefined;
     throw error;
   }
+}
 
-  return {
-    ...target,
-    absolutePath,
-    createdAt: details.birthtimeMs || details.ctimeMs,
-    size,
-    modifiedAt: details.mtimeMs,
-    trackedByGit,
-    symlink: details.isSymbolicLink(),
-    exists: true,
-  };
+async function findUnsafeReason(
+  root: string,
+  path: string,
+): Promise<string | undefined> {
+  try {
+    await assertSafeProjectTarget(root, path);
+    return undefined;
+  } catch (error) {
+    if (isInaccessibleError(error)) throw error;
+    return error instanceof Error ? error.message : String(error);
+  }
 }

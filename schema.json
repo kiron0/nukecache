@@ -24,7 +24,7 @@
     "dryRun": {
       "type": "boolean",
       "default": false,
-      "description": "Default to simulation/dry-run mode for cleanup operations in this project."
+      "description": "Always preview. No cleanup command deletes anything in this project while this is on."
     },
     "safe": {
       "type": "boolean",
@@ -34,12 +34,12 @@
     "force": {
       "type": "boolean",
       "default": false,
-      "description": "Allow clearing rebuildable and global caches without requiring the --force CLI flag."
+      "description": "Also offer caches marked rebuild, as --force does. Caches in use stay protected, and --safe wins."
     },
     "json": {
       "type": "boolean",
       "default": false,
-      "description": "Default command outputs to structured JSON instead of formatted terminal text."
+      "description": "Print JSON whenever the command does not need to ask a question."
     },
     "packageManagers": {
       "type": "array",
@@ -73,7 +73,7 @@
         "type": "string"
       },
       "default": [],
-      "description": "List of detector IDs, tool names (e.g. 'turbo', 'vite'), or exact relative paths to skip."
+      "description": "List of detector IDs, tool names (e.g. 'turbo', 'vite'), or relative paths to skip. A folder that contains an ignored cache is skipped too."
     },
     "include": {
       "type": "array",

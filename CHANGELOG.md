@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.7.0
+
+Safety:
+
+- Keep ignored caches. A shared folder such as `node_modules/.cache` is left out when it contains an ignored cache, and `--ignore` now works with `sweep`, `reclaim`, and `orphaned`.
+- Apply `dryRun` from the config file to `reclaim`, `orphaned`, `sweep`, and Docker cleanup, not only `clean`.
+- Let `--safe` win over `force` in the config file, and keep `force` in the config file from clearing caches that are in use.
+- Stop when `--cwd` or the `sweep` folder does not exist, instead of using a parent project or reporting nothing.
+- Recognize Git-tracked files reached through symlinks or written with different capitals, and ignore `GIT_DIR` and similar variables set by Git hooks.
+- Never run a repository's `core.fsmonitor` hook while checking tracked files.
+- Use the strictest safety level when cache definitions overlap, and give every target a unique ID.
+- Protect `.npmrc`, `.ssh`, `.aws`, `.gnupg`, `.github`, `lib`, `node_modules`, and nested Git repositories from custom cache paths.
+- Remove control characters from project data before printing it.
+- Quote arguments for Windows shells and refuse unsafe ones.
+- `list --orphaned` is read-only. `clean --docker --force` asks for confirmation unless `--yes` is used.
+
+Fixes:
+
+- Match running tools to the project they run in, so a dev server elsewhere, or a script such as `nkc clean && next build`, no longer blocks cleanup. `sweep` now skips caches in use.
+- Read running processes from `/proc` on Linux and PowerShell on Windows.
+- `sweep` finds packages inside monorepos, reads each project's config, filters `--json` output by age, and reports projects it could not read.
+- Base cache age on the newest file inside the cache, not on the folder date.
+- `reclaim --json --yes` and `orphaned --json --yes` now clean and print the result. Without `--yes` they only list.
+- `orphaned` checks workspace roots, installed packages, scripts, and frameworks that bundle the tool.
+- Read Docker sizes in decimal units and support the current `docker builder prune` summary.
+- `check-update` reports a failed check and exits with code 1 instead of saying the version is current.
+- Continue when a cache path is a file, is unreadable, or disappears during cleanup. Clear `.tsbuildinfo` files stored under source folders.
+- Keep the permissions and symlink of an existing config file.
+- Reject options that had no effect: `sweep --yes`, and `--global` with `sweep`, `reclaim`, or `orphaned`.
+
+Performance and maintenance:
+
+- Scan a limited number of projects at once during `sweep` and list processes once per run.
+- Skip the search for `.tsbuildinfo` files when run from the home folder.
+- Wait 30 minutes after a failed update check, and skip automatic checks in CI.
+- Require Node.js 20.12 or newer, as `@clack/prompts` already did.
+- Run releases only for commits pushed to `main` in this repository, and test on Linux, macOS, and Windows.
+
 ## 0.6.0
 
 - Remove programmatic API (`src/index.ts`, CJS/ESM library exports, type declarations). CLI-only distribution.

@@ -1,42 +1,39 @@
 import { lstat, realpath } from "node:fs/promises";
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  parse,
-  relative,
-  resolve,
-  sep,
-} from "node:path";
+import { dirname, join, parse, relative, resolve, sep } from "node:path";
+
+import { pathExists } from "./exists";
+import { canonicalPath, isStrictlyWithin, isWithin } from "./paths";
 
 const PROTECTED_NAMES = new Set([
+  ".aws",
   ".git",
-  ".env",
-  ".env.local",
-  ".env.production",
-  "app",
+  ".github",
+  ".gnupg",
+  ".hg",
+  ".npmrc",
+  ".ssh",
+  ".svn",
   "bun.lock",
   "bun.lockb",
-  "components",
-  "data",
   "deno.lock",
   "npm-shrinkwrap.json",
   "package-lock.json",
   "package.json",
-  "pages",
   "pnpm-lock.yaml",
-  "public",
-  "src",
+  "pnpm-workspace.yaml",
   "yarn.lock",
 ]);
 
-function isWithin(parent: string, child: string): boolean {
-  const path = relative(parent, child);
-  return (
-    path === "" ||
-    (!path.startsWith(`..${sep}`) && path !== ".." && !isAbsolute(path))
-  );
-}
+const PROTECTED_SOURCE_NAMES = new Set([
+  "app",
+  "components",
+  "data",
+  "pages",
+  "public",
+  "src",
+]);
+
+const PROTECTED_AS_TARGET = new Set(["lib", "node_modules"]);
 
 export async function assertSafeProjectTarget(
   projectRoot: string,
@@ -44,52 +41,70 @@ export async function assertSafeProjectTarget(
 ): Promise<void> {
   const root = resolve(projectRoot);
   const target = resolve(targetPath);
-  const filesystemRoot = parse(target).root;
 
-  if (target === root || target === filesystemRoot || !isWithin(root, target)) {
+  if (target === parse(target).root || !isStrictlyWithin(root, target)) {
     throw new Error(`Unsafe cleanup path outside project boundary: ${target}`);
   }
 
   const relativePath = relative(root, target);
-  const parts = relativePath.split(sep);
-  if (parts.some(isProtectedName)) {
-    throw new Error(
-      `Protected project path cannot be removed: ${relativePath}`,
-    );
-  }
+  assertUnprotected(relativePath, isBuildInfo(target));
 
   const rootRealPath = await realpath(root);
   const details = await lstat(target);
-  if (details.isSymbolicLink()) return;
-
-  const targetRealPath = await realpath(target);
-  if (!isWithin(rootRealPath, targetRealPath)) {
-    throw new Error(`Target resolves outside project boundary: ${target}`);
+  if (!details.isSymbolicLink()) {
+    if (!isWithin(rootRealPath, await realpath(target))) {
+      throw new Error(`Target resolves outside project boundary: ${target}`);
+    }
   }
-
-  const parentRealPath = await realpath(dirname(target));
-  if (!isWithin(rootRealPath, parentRealPath)) {
+  if (!isWithin(rootRealPath, await realpath(dirname(target)))) {
     throw new Error(
       `Target parent resolves outside project boundary: ${target}`,
     );
   }
 
-  if (isProtectedName(basename(target)) || isDatabaseFile(basename(target))) {
+  const canonicalRelativePath = relative(
+    rootRealPath,
+    await canonicalPath(target),
+  );
+  assertUnprotected(
+    canonicalRelativePath,
+    details.isFile() && isBuildInfo(target),
+  );
+
+  if (details.isDirectory() && (await pathExists(join(target, ".git")))) {
+    throw new Error(
+      `Protected project path cannot be removed: ${relativePath} is a Git repository`,
+    );
+  }
+}
+
+function assertUnprotected(
+  relativePath: string,
+  allowSourceParents: boolean,
+): void {
+  const parts = relativePath.split(sep).map((part) => part.toLowerCase());
+  const name = parts.at(-1) ?? "";
+  if (
+    parts.some(
+      (part) =>
+        PROTECTED_NAMES.has(part) ||
+        part === ".env" ||
+        part.startsWith(".env.") ||
+        (!allowSourceParents && PROTECTED_SOURCE_NAMES.has(part)),
+    ) ||
+    PROTECTED_AS_TARGET.has(name) ||
+    isDatabaseFile(name)
+  ) {
     throw new Error(
       `Protected project path cannot be removed: ${relativePath}`,
     );
   }
 }
 
-function isProtectedName(name: string): boolean {
-  const normalized = name.toLowerCase();
-  return (
-    PROTECTED_NAMES.has(normalized) ||
-    normalized === ".env" ||
-    normalized.startsWith(".env.")
-  );
+function isBuildInfo(path: string): boolean {
+  return path.toLowerCase().endsWith(".tsbuildinfo");
 }
 
 function isDatabaseFile(name: string): boolean {
-  return /\.(?:db|sqlite|sqlite3)$/iu.test(name);
+  return /\.(?:db|sqlite|sqlite3)$/u.test(name);
 }

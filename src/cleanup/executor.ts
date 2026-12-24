@@ -1,6 +1,7 @@
 import { lstat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
+import { isAbsentError } from "../filesystem/exists";
 import { calculateSize } from "../filesystem/size";
 import { removeProjectTarget } from "../filesystem/remove";
 import { assertSafeProjectTarget } from "../filesystem/safety";
@@ -53,6 +54,14 @@ export async function executeCleanup(
       });
       result.bytesFreed += bytesFreed;
     } catch (error) {
+      if (!item.target.cleanup && isAbsentError(error)) {
+        result.skipped.push({
+          id: item.target.id,
+          path: item.target.path,
+          reason: "Already removed",
+        });
+        continue;
+      }
       result.failed.push({
         id: item.target.id,
         path: item.target.path,

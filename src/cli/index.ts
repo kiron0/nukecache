@@ -10,11 +10,11 @@ import {
   spinner,
 } from "@clack/prompts";
 import { readFile } from "node:fs/promises";
+import { basename, join, relative, resolve } from "node:path";
 
 import { executeCleanup } from "../cleanup/executor";
 import { createCleanupPlan } from "../cleanup/planner";
 import { detectCaches } from "../detect";
-import { removeProjectTarget } from "../filesystem/remove";
 import {
   formatAge,
   formatBytes,
@@ -30,17 +30,23 @@ import {
   formatSweepTable,
   formatTarget,
   formatWarnings,
+  printable,
   printThanks,
 } from "../output";
 import { parseSize, selectReclaimCandidates } from "../reclaim";
-import { sweep } from "../sweep";
+import { sweep, type SweepResult } from "../sweep";
 import { detectOrphanedCaches } from "../orphaned";
 import {
   isDockerAvailable,
   getDockerDiskUsage,
   pruneDockerBuildCache,
 } from "../docker";
-import type { CacheTarget, CleanupPlan, DetectionResult } from "../types";
+import type {
+  CacheTarget,
+  CleanupPlan,
+  CleanupResult,
+  DetectionResult,
+} from "../types";
 import {
   checkForUpdate,
   checkUpdateManually,
@@ -56,7 +62,11 @@ import {
   runInteractiveConfig,
 } from "./config";
 import { loadConfig } from "../project/config";
-import { createProjectContext } from "../project/root";
+import { assertDirectory, createProjectContext } from "../project/root";
+import { resolveArgs, type ResolvedArgs } from "./settings";
+
+const REGISTRY_UNREACHABLE =
+  "Could not reach the npm registry. Check your connection and try again.";
 
 function startSpinner(json: boolean, msg: string): (stopMsg?: string) => void {
   const s = !json && process.stderr.isTTY ? spinner() : undefined;
@@ -102,33 +112,36 @@ async function main(): Promise<void> {
     });
   }
   try {
-    const args = parseCliArgs(process.argv.slice(2));
+    const parsed = parseCliArgs(process.argv.slice(2));
     const version = await getVersion();
-    if (args.help) {
+    if (parsed.help) {
       printHelp();
       printThanks();
       return;
     }
-    if (args.version) {
+    if (parsed.version) {
       console.log(`nukecache ${version}`);
       printThanks();
       return;
     }
-    if (args.checkUpdate) {
-      await handleManualUpdateCheck(version, args);
+    if (parsed.checkUpdate) {
+      await handleManualUpdateCheck(version, parsed);
       return;
     }
 
-    const context = await createProjectContext(args.cwd);
+    if (parsed.cwd !== undefined) await assertDirectory(parsed.cwd, "--cwd");
+    const context = await createProjectContext(parsed.cwd);
     const isInteractive =
-      !args.json && Boolean(process.stdin.isTTY && process.stdout.isTTY);
+      !parsed.json && Boolean(process.stdin.isTTY && process.stdout.isTTY);
     await resolveConfigCollision(context.root, isInteractive);
     const config = await loadConfig(context.root);
+    const args = resolveArgs(parsed, config);
 
     if (
       !args.noUpdateCheck &&
       !config.noUpdateCheck &&
-      process.env.NUKECACHE_NO_UPDATE_CHECK !== "1"
+      process.env.NUKECACHE_NO_UPDATE_CHECK !== "1" &&
+      !isContinuousIntegration()
     ) {
       await handleUpdateCheck(version, args);
     }
@@ -163,29 +176,6 @@ async function main(): Promise<void> {
       );
       if (!args.json) printThanks();
       return;
-    }
-
-    if (!args.json && config.json) {
-      args.json = true;
-    }
-    if (args.command === "clean" && !args.dryRun && config.dryRun) {
-      args.dryRun = true;
-    }
-    if (args.command === "clean" && !args.safe && config.safe) {
-      args.safe = true;
-    }
-    if (args.command === "clean" && !args.force && config.force) {
-      args.force = true;
-    }
-    if (
-      args.command === "largest" &&
-      args.limit === undefined &&
-      config.limit
-    ) {
-      args.limit = config.limit;
-    }
-    if (args.command === "old" && args.days === undefined && config.days) {
-      args.days = config.days;
     }
 
     if (args.docker) {
@@ -305,9 +295,10 @@ async function main(): Promise<void> {
     if (selectedIds === undefined) return;
     const plan = createCleanupPlan(detection.context.root, detection.targets, {
       selectedIds,
-      safeOnly: !args.force,
+      safeOnly: !args.allowRebuild,
       allowGlobal: args.global,
-      allowRebuild: args.force,
+      allowRebuild: args.allowRebuild,
+      allowActive: args.allowActive,
     });
 
     if (args.dryRun) {
@@ -370,16 +361,22 @@ async function main(): Promise<void> {
   }
 }
 
+function isContinuousIntegration(): boolean {
+  const value = process.env.CI;
+  return value !== undefined && value !== "" && value !== "false";
+}
+
 async function selectTargets(
   detection: DetectionResult,
-  args: CliArgs,
+  args: ResolvedArgs,
 ): Promise<string[] | undefined> {
   const eligible = detection.targets.filter(
     (target) =>
       !target.trackedByGit &&
+      !target.unsafeReason &&
       ((target.scope === "project" &&
         (target.safety === "safe" ||
-          (args.force && target.safety === "rebuild"))) ||
+          (args.allowRebuild && target.safety === "rebuild"))) ||
         (args.global &&
           target.scope === "global" &&
           target.safety === "global" &&
@@ -405,12 +402,15 @@ async function selectTargets(
     message: "Select caches to clear",
     options: eligible.map((target) => ({
       value: target.id,
-      label: `${target.name} · ${formatBytes(target.size)}`,
-      hint: `${target.path} (${target.safety})`,
+      label: `${printable(target.name)} · ${formatBytes(target.size)}`,
+      hint: `${printable(target.path)} (${target.safety}${target.activeProcess ? ", in use" : ""})`,
     })),
     initialValues: eligible
       .filter(
-        (target) => target.scope === "project" && target.safety === "safe",
+        (target) =>
+          target.scope === "project" &&
+          target.safety === "safe" &&
+          (!target.activeProcess || args.allowActive),
       )
       .map((target) => target.id),
     required: false,
@@ -459,6 +459,7 @@ function toTargetJson(target: CacheTarget) {
     consequences: target.consequences,
     trackedByGit: target.trackedByGit,
     symlink: target.symlink,
+    inUse: target.activeProcess !== undefined,
     createdAt: new Date(target.createdAt).toISOString(),
     modifiedAt: new Date(target.modifiedAt).toISOString(),
   };
@@ -527,6 +528,7 @@ async function handleManualUpdateCheck(
   if (args.json) {
     const result = await checkUpdateManually(version, { force: args.force });
     console.log(JSON.stringify(result, null, 2));
+    if (result.failed) process.exitCode = 1;
     return;
   }
 
@@ -535,7 +537,10 @@ async function handleManualUpdateCheck(
     const checkSpinner = spinner();
     checkSpinner.start("Checking npm registry for updates");
     const result = await checkUpdateManually(version, { force: args.force });
-    if (result.rateLimited) {
+    if (result.failed) {
+      process.exitCode = 1;
+      checkSpinner.stop(REGISTRY_UNREACHABLE);
+    } else if (result.rateLimited) {
       checkSpinner.stop(
         `Checked recently (rate limited, 60s cooldown). Latest: v${result.latestVersion}`,
       );
@@ -580,8 +585,12 @@ async function handleManualUpdateCheck(
       `Update available: ${result.currentVersion} → ${result.latestVersion}`,
     );
     console.log("Run: npm install --global nukecache@latest");
-  } else {
+  } else if (!result.failed) {
     console.log(`nukecache is up to date (${result.currentVersion})`);
+  }
+  if (result.failed) {
+    console.error(REGISTRY_UNREACHABLE);
+    process.exitCode = 1;
   }
   if (result.rateLimited) {
     console.log(
@@ -670,7 +679,7 @@ Options:
   --days <number>                   Age threshold for old/sweep commands
   --docker                          Operate on Docker build cache (list/clean)
   --dry-run                         Preview; never delete
-  --force                           Include rebuildable/global caches; bypass active-cache protection
+  --force                           Include rebuildable caches and caches in use
   --global                          Package-manager cache scope
   --ignore <id|tool|path>           Skip target (repeatable)
   --json                            Emit machine-readable JSON
@@ -678,36 +687,42 @@ Options:
   --min-age <days>                  Same as --days for sweep (alias)
   --no-update-check                 Disable update check for this run
   --project                         Include project scope with --global
+  --orphaned                        Limit list or clean to orphaned caches
   --safe                            Restrict cleanup to safe targets
   --yes, -y                         Skip confirmation; global requires --force
   --help, -h                        Show help
   --version, -v                     Show version`);
 }
 
-async function handleSweep(args: CliArgs): Promise<void> {
-  const baseDir = args.sweepDir ?? process.cwd();
+async function handleSweep(args: ResolvedArgs): Promise<void> {
+  const baseDir = resolve(args.cwd ?? process.cwd(), args.sweepDir ?? ".");
   const days = args.days ?? args.minAge;
   const isInteractive =
     !args.json && Boolean(process.stdin.isTTY && process.stdout.isTTY);
 
   const stopSweep = startSpinner(args.json, `Scanning ${baseDir}`);
-
-  const result = await sweep(baseDir, {
-    ...(days !== undefined ? { days } : {}),
-  });
-
+  let result: SweepResult;
+  try {
+    result = await sweep(baseDir, {
+      ignore: args.ignore,
+      ...(days !== undefined ? { days } : {}),
+    });
+  } catch (error) {
+    stopSweep("Scan failed");
+    throw error;
+  }
   stopSweep(
-    `Scanned ${result.projects.length} project(s), ${result.allTargets.length} cache(s) found`,
+    `Scanned ${result.scannedProjects} project(s), ${result.allTargets.length} cache(s) found`,
   );
-
-  if (result.allTargets.length === 0) {
-    if (args.json) {
-      console.log(JSON.stringify({ baseDir, projects: [], totalBytes: 0 }));
-    } else {
-      console.log("No reclaimable caches found.");
-      printThanks();
-    }
-    return;
+  if (!args.json) {
+    const warnings = [
+      ...result.warnings,
+      ...result.skipped.map(({ root, reason }) => ({
+        tool: "skipped",
+        message: `${root}: ${reason.split("\n")[0] ?? reason}`,
+      })),
+    ];
+    if (warnings.length > 0) console.error(formatWarnings(warnings));
   }
 
   if (args.json) {
@@ -718,9 +733,17 @@ async function handleSweep(args: CliArgs): Promise<void> {
           root: p.root,
           caches: p.detection.targets.map(toTargetJson),
         })),
+        skipped: result.skipped,
+        warnings: result.warnings,
         totalBytes: result.totalBytes,
       }),
     );
+    return;
+  }
+
+  if (result.allTargets.length === 0) {
+    console.log("No reclaimable caches found.");
+    printThanks();
     return;
   }
 
@@ -742,8 +765,19 @@ async function handleSweep(args: CliArgs): Promise<void> {
   intro("nukecache sweep");
 
   const sweepEligible = result.allTargets.filter(
-    (t) => !t.trackedByGit && !t.symlink && t.safety === "safe",
+    (t) =>
+      !t.trackedByGit &&
+      !t.symlink &&
+      !t.unsafeReason &&
+      t.safety === "safe" &&
+      (!t.activeProcess || args.allowActive),
   );
+  const inUse = result.allTargets.filter((t) => t.activeProcess).length;
+  if (inUse > 0 && !args.allowActive) {
+    console.log(
+      `${inUse} cache(s) are in use by a running tool and were left out. Use --force to include them.`,
+    );
+  }
 
   if (sweepEligible.length === 0) {
     console.log("No safe targets available for cleanup.");
@@ -755,12 +789,12 @@ async function handleSweep(args: CliArgs): Promise<void> {
     message: "Select caches to clear",
     options: sweepEligible.map((t) => ({
       value: t.absolutePath,
-      label: `${t.projectRoot.split("/").at(-1)} · ${t.path}  ${formatBytes(t.size)}`,
+      label: printable(
+        `${basename(t.projectRoot)} · ${t.path}  ${formatBytes(t.size)}`,
+      ),
       hint: `${t.safety} · ${formatAge(t.modifiedAt)}`,
     })),
-    initialValues: sweepEligible
-      .filter((t) => t.safety === "safe")
-      .map((t) => t.absolutePath),
+    initialValues: sweepEligible.map((t) => t.absolutePath),
     required: false,
   });
 
@@ -780,39 +814,42 @@ async function handleSweep(args: CliArgs): Promise<void> {
     return;
   }
 
-  let totalFreed = 0;
-  const removed: string[] = [];
-  const failed: Array<{ path: string; error: string }> = [];
-  const selectedSet = new Set(selected);
-
-  for (const target of sweepEligible) {
-    if (!selectedSet.has(target.absolutePath)) continue;
-    try {
-      await removeProjectTarget(target.projectRoot, target.absolutePath);
-      totalFreed += target.size;
-      removed.push(target.path);
-    } catch (error) {
-      failed.push({
-        path: target.path,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
+  const selectedPaths = new Set(selected);
+  const combined: CleanupResult = {
+    removed: [],
+    skipped: [],
+    failed: [],
+    bytesFreed: 0,
+  };
+  const stopCleanup = startSpinner(false, "Clearing caches");
+  for (const { root, detection } of result.projects) {
+    const targets = detection.targets.filter((target) =>
+      selectedPaths.has(target.absolutePath),
+    );
+    if (targets.length === 0) continue;
+    const outcome = await executeCleanup(
+      createCleanupPlan(root, targets, {
+        allowActive: args.allowActive,
+        allowRebuild: false,
+      }),
+    );
+    const locate = <T extends { path: string }>(item: T): T => ({
+      ...item,
+      path: join(relative(result.baseDir, root), item.path),
+    });
+    combined.removed.push(...outcome.removed.map(locate));
+    combined.skipped.push(...outcome.skipped.map(locate));
+    combined.failed.push(...outcome.failed.map(locate));
+    combined.bytesFreed += outcome.bytesFreed;
   }
-
-  const lines = ["Sweep complete", ""];
-  if (removed.length > 0)
-    lines.push("Removed:", ...removed.map((p) => `  ${p}`));
-  if (failed.length > 0)
-    lines.push("", "Failed:", ...failed.map((f) => `  ${f.path}  ${f.error}`));
-  lines.push("", `Freed: ${formatBytes(totalFreed)}`);
-  console.log(lines.join("\n"));
+  stopCleanup("Cleanup finished");
+  console.log(formatResult(combined));
   printThanks();
-
-  if (failed.length > 0) process.exitCode = 1;
+  if (combined.failed.length > 0) process.exitCode = 1;
 }
 
 async function handleReclaim(
-  args: CliArgs,
+  args: ResolvedArgs,
   context: Awaited<ReturnType<typeof createProjectContext>>,
   config: Awaited<ReturnType<typeof loadConfig>>,
 ): Promise<void> {
@@ -825,13 +862,21 @@ async function handleReclaim(
   const detection = await detectCaches({
     cwd: context.root,
     config,
+    ignore: args.ignore,
     scope: "project",
   });
   stopDetect(`Scanned ${detection.context.root}`);
 
-  const candidates = selectReclaimCandidates(detection.targets, targetBytes);
+  if (!args.json && detection.warnings.length > 0) {
+    console.error(formatWarnings(detection.warnings));
+  }
 
-  if (args.json) {
+  const candidates = selectReclaimCandidates(detection.targets, targetBytes, {
+    safeOnly: args.safe,
+    allowActive: args.allowActive,
+  });
+
+  if (args.json && (!args.yes || args.dryRun)) {
     const estimated = candidates.reduce((s, t) => s + t.size, 0);
     console.log(
       JSON.stringify({
@@ -843,9 +888,9 @@ async function handleReclaim(
     return;
   }
 
-  console.log(formatReclaimPlan(candidates, targetBytes));
+  if (!args.json) console.log(formatReclaimPlan(candidates, targetBytes));
 
-  if (candidates.length === 0) {
+  if (candidates.length === 0 && !args.json) {
     printThanks();
     return;
   }
@@ -869,15 +914,15 @@ async function handleReclaim(
 
   const plan = createCleanupPlan(context.root, detection.targets, {
     selectedIds: candidates.map((t) => t.id),
-    safeOnly: false,
-    allowGlobal: false,
+    allowRebuild: !args.safe,
+    allowActive: args.allowActive,
   });
 
   await runCleanupPlan(plan, args.json);
 }
 
 async function handleOrphaned(
-  args: CliArgs,
+  args: ResolvedArgs,
   context: Awaited<ReturnType<typeof createProjectContext>>,
   config: Awaited<ReturnType<typeof loadConfig>>,
 ): Promise<void> {
@@ -886,16 +931,21 @@ async function handleOrphaned(
   const detection = await detectCaches({
     cwd: context.root,
     config,
+    ignore: args.ignore,
     scope: "project",
   });
   stopDetect(`Scanned ${detection.context.root}`);
+
+  if (!args.json && detection.warnings.length > 0) {
+    console.error(formatWarnings(detection.warnings));
+  }
 
   const orphaned = await detectOrphanedCaches(
     detection.targets,
     detection.context,
   );
 
-  if (args.json) {
+  if (args.json && (!args.yes || args.dryRun)) {
     console.log(
       JSON.stringify({
         orphaned: orphaned.map(({ target, reason }) => ({
@@ -908,9 +958,9 @@ async function handleOrphaned(
     return;
   }
 
-  console.log(formatOrphaned(orphaned));
+  if (!args.json) console.log(formatOrphaned(orphaned));
 
-  if (orphaned.length === 0) {
+  if (orphaned.length === 0 && !args.json) {
     printThanks();
     return;
   }
@@ -941,9 +991,8 @@ async function handleOrphaned(
     context.root,
     orphaned.map(({ target }) => target),
     {
-      selectedIds: orphaned.map(({ target }) => target.id),
-      safeOnly: false,
-      allowGlobal: false,
+      allowRebuild: !args.safe,
+      allowActive: args.allowActive,
     },
   );
 
@@ -989,6 +1038,10 @@ async function handleDockerClean(args: CliArgs): Promise<void> {
 
   if (args.dryRun) {
     const usage = await getDockerDiskUsage();
+    if (args.json) {
+      console.log(JSON.stringify({ dryRun: true, ...usage }));
+      return;
+    }
     console.log(
       formatDockerUsage(usage.buildCacheSize, usage.buildCacheReclaimable),
     );
@@ -999,7 +1052,7 @@ async function handleDockerClean(args: CliArgs): Promise<void> {
 
   const isInteractive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
 
-  if (!args.yes && !args.force) {
+  if (!args.yes) {
     if (!isInteractive) {
       throw new Error(
         "Docker prune requires confirmation. Use clean --docker --yes or --dry-run.",
@@ -1013,7 +1066,7 @@ async function handleDockerClean(args: CliArgs): Promise<void> {
     console.log("");
     if (
       !(await confirmAction(
-        "Prune all Docker build cache? (docker builder prune --force)",
+        "Prune unused Docker build cache? (docker builder prune)",
         "Cleanup skipped.",
       ))
     ) {
@@ -1023,18 +1076,23 @@ async function handleDockerClean(args: CliArgs): Promise<void> {
 
   const stopPrune = startSpinner(args.json, "Running docker builder prune");
 
-  const result = await pruneDockerBuildCache(true);
+  const reclaimedBytes = await pruneDockerBuildCache();
   stopPrune("Done");
 
   if (args.json) {
-    console.log(JSON.stringify({ reclaimedBytes: result.reclaimedBytes }));
+    console.log(JSON.stringify({ reclaimedBytes }));
     return;
   }
 
   console.log(
-    `Docker build cache pruned. Freed: ${formatBytes(result.reclaimedBytes)}`,
+    `Docker build cache pruned. Freed: ${formatBytes(reclaimedBytes)}`,
   );
   printThanks();
 }
+
+process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+  if (error.code === "EPIPE") process.exit(0);
+  throw error;
+});
 
 void main();

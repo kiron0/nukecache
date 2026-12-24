@@ -3,13 +3,17 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
+import { windowsCommandLine } from "./process/command";
+
 export const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 export const MANUAL_RATE_LIMIT_MS = 60 * 1000;
+export const FAILURE_BACKOFF_MS = 30 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 1_200;
 const REGISTRY_URL = "https://registry.npmjs.org/nukecache/latest";
 
 interface UpdateCache {
   checkedAt?: number;
+  failedAt?: number;
   ignoredVersion?: string;
   latestVersion?: string;
 }
@@ -29,6 +33,7 @@ export interface UpdateCheckOptions {
 
 export interface ManualUpdateResult {
   currentVersion: string;
+  failed?: true;
   latestVersion: string;
   rateLimited: boolean;
   releaseUrl: string;
@@ -47,21 +52,23 @@ export async function checkUpdateManually(
   const cache = await readCache(cachePath);
   let latestVersion = cache.latestVersion;
   const isRateLimited = Boolean(
-    !options.force &&
-    cache.checkedAt &&
-    now - cache.checkedAt < MANUAL_RATE_LIMIT_MS,
+    !options.force && isRecent(cache.checkedAt, now, MANUAL_RATE_LIMIT_MS),
   );
+  let failed = false;
 
   if (!isRateLimited) {
     try {
       latestVersion = await fetchLatestVersion(options.fetcher ?? fetch);
       await writeCache(cachePath, {
-        ...cache,
+        ...(cache.ignoredVersion
+          ? { ignoredVersion: cache.ignoredVersion }
+          : {}),
         checkedAt: now,
         latestVersion,
       });
     } catch {
       // Manual checks handle network errors gracefully without crashing.
+      failed = true;
     }
   }
 
@@ -72,6 +79,7 @@ export async function checkUpdateManually(
 
   return {
     currentVersion,
+    ...(failed ? { failed: true as const } : {}),
     latestVersion: effectiveLatest,
     rateLimited: isRateLimited,
     releaseUrl: "https://github.com/kiron0/nukecache/releases/latest",
@@ -95,18 +103,21 @@ export async function checkForUpdate(
 
   if (
     options.force ||
-    !cache.checkedAt ||
-    now - cache.checkedAt >= CHECK_INTERVAL_MS
+    (!isRecent(cache.checkedAt, now, CHECK_INTERVAL_MS) &&
+      !isRecent(cache.failedAt, now, FAILURE_BACKOFF_MS))
   ) {
     try {
       latestVersion = await fetchLatestVersion(options.fetcher ?? fetch);
       await writeCache(cachePath, {
-        ...cache,
+        ...(cache.ignoredVersion
+          ? { ignoredVersion: cache.ignoredVersion }
+          : {}),
         checkedAt: now,
         latestVersion,
       });
     } catch {
       // Update checks must never block normal commands.
+      await writeCache(cachePath, { ...cache, failedAt: now });
     }
   }
 
@@ -137,15 +148,15 @@ export function installUpdate(version: string): Promise<void> {
   }
 
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      "npm",
-      ["install", "--global", `nukecache@${version}`],
-      {
-        stdio: "inherit",
-        windowsHide: true,
-        shell: process.platform === "win32",
-      },
-    );
+    const args = ["install", "--global", `nukecache@${version}`];
+    const child =
+      process.platform === "win32"
+        ? spawn(windowsCommandLine("npm", args), {
+            stdio: "inherit",
+            windowsHide: true,
+            shell: true,
+          })
+        : spawn("npm", args, { stdio: "inherit" });
     child.once("error", reject);
     child.once("exit", (code, signal) => {
       if (code === 0) resolve();
@@ -198,6 +209,16 @@ export function compareVersions(left: string, right: string): number {
     return leftPart.localeCompare(rightPart);
   }
   return 0;
+}
+
+function isRecent(
+  timestamp: number | undefined,
+  now: number,
+  windowMs: number,
+): boolean {
+  if (timestamp === undefined) return false;
+  const elapsed = now - timestamp;
+  return elapsed >= 0 && elapsed < windowMs;
 }
 
 async function fetchLatestVersion(fetcher: typeof fetch): Promise<string> {
@@ -261,6 +282,10 @@ async function readCache(path: string): Promise<UpdateCache> {
       ...(typeof record.checkedAt === "number" &&
       Number.isFinite(record.checkedAt)
         ? { checkedAt: record.checkedAt }
+        : {}),
+      ...(typeof record.failedAt === "number" &&
+      Number.isFinite(record.failedAt)
+        ? { failedAt: record.failedAt }
         : {}),
       ...(typeof record.ignoredVersion === "string" &&
       parseVersion(record.ignoredVersion)

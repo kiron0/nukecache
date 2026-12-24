@@ -1,3 +1,4 @@
+import { NOT_SELECTED } from "../output";
 import type { CacheTarget, CleanupPlan, CleanupPlanItem } from "../types";
 
 export interface PlanOptions {
@@ -5,6 +6,7 @@ export interface PlanOptions {
   safeOnly?: boolean;
   allowGlobal?: boolean;
   allowRebuild?: boolean;
+  allowActive?: boolean;
 }
 
 export function createCleanupPlan(
@@ -17,19 +19,23 @@ export function createCleanupPlan(
     : undefined;
   const safeOnly = options.safeOnly ?? true;
   const allowRebuild = options.allowRebuild ?? !safeOnly;
+  const allowActive = options.allowActive ?? options.allowRebuild ?? false;
 
   const items: CleanupPlanItem[] = targets.map((target) => {
     if (selected && !selected.has(target.id)) {
-      return { target, action: "skip", reason: "Not selected" };
+      return { target, action: "skip", reason: NOT_SELECTED };
     }
     if (target.trackedByGit) {
       return { target, action: "skip", reason: "Tracked by Git" };
     }
-    if (target.activeProcess && !options.allowRebuild) {
+    if (target.unsafeReason) {
+      return { target, action: "skip", reason: target.unsafeReason };
+    }
+    if (target.activeProcess && !allowActive) {
       return {
         target,
         action: "skip",
-        reason: `In use by ${target.activeProcess.command.split(" ")[0]} (PID ${target.activeProcess.pid}) — use --force to override`,
+        reason: `In use by ${processName(target)} (PID ${target.activeProcess.pid}) — use --force to override`,
       };
     }
     if (target.scope === "global") {
@@ -63,4 +69,12 @@ export function createCleanupPlan(
       0,
     ),
   };
+}
+
+function processName(target: CacheTarget): string {
+  const executable = target.activeProcess?.command.split(" ")[0] ?? "";
+  const name = executable.split(/[\\/]/u).at(-1) ?? "";
+  return /^(?:node|bun|deno|sh|bash|zsh|)(?:\.exe)?$/iu.test(name)
+    ? target.tool
+    : name;
 }

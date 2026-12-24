@@ -1,9 +1,9 @@
-import { readFile, readdir } from "node:fs/promises";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { dirname, parse, resolve } from "node:path";
 
 import type { ProjectContext } from "../types";
 
-const ROOT_MARKERS = [
+export const ROOT_MARKERS = [
   "package.json",
   "pnpm-workspace.yaml",
   "pnpm-lock.yaml",
@@ -13,12 +13,22 @@ const ROOT_MARKERS = [
   "bun.lockb",
 ];
 
-async function containsRootMarker(path: string): Promise<boolean> {
+export async function containsRootMarker(path: string): Promise<boolean> {
   try {
     const entries = new Set(await readdir(path));
     return ROOT_MARKERS.some((marker) => entries.has(marker));
   } catch {
     return false;
+  }
+}
+
+export async function assertDirectory(
+  path: string,
+  label: string,
+): Promise<void> {
+  const details = await stat(path).catch(() => undefined);
+  if (!details?.isDirectory()) {
+    throw new Error(`${label} is not a readable directory: ${path}`);
   }
 }
 
