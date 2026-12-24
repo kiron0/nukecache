@@ -43,7 +43,7 @@ describe("project detection", () => {
     await writeFile(join(root, "node_modules", ".vite", "entry"), "vite-cache");
     await writeFile(join(root, "tsconfig.tsbuildinfo"), "typescript-cache");
 
-    const result = await detectCaches({ cwd: root });
+    const result = await detectCaches({ processes: [], cwd: root });
     const paths = result.targets.map((target) => target.path);
 
     expect(paths).toContain(".next/cache");
@@ -69,7 +69,7 @@ describe("project detection", () => {
       }),
     );
 
-    const result = await detectCaches({ cwd: root });
+    const result = await detectCaches({ processes: [], cwd: root });
     expect(result.targets.map((target) => target.path)).toEqual([
       ".manual-cache",
     ]);
@@ -78,7 +78,11 @@ describe("project detection", () => {
   it("rejects custom paths escaping the project", async () => {
     const root = await project();
     await expect(
-      detectCaches({ cwd: root, config: { include: ["../outside"] } }),
+      detectCaches({
+        processes: [],
+        cwd: root,
+        config: { include: ["../outside"] },
+      }),
     ).rejects.toThrow("escapes project boundary");
   });
 
@@ -90,7 +94,7 @@ describe("project detection", () => {
       await writeFile(join(outside, "outside.tsbuildinfo"), "outside");
       await symlink(outside, join(root, "linked"));
 
-      const result = await detectCaches({ cwd: root });
+      const result = await detectCaches({ processes: [], cwd: root });
       expect(result.targets).toHaveLength(0);
     },
   );
@@ -109,7 +113,7 @@ describe("project detection", () => {
       await writeFile(join(root, path, "entry"), path);
     }
 
-    const result = await detectCaches({ cwd: root });
+    const result = await detectCaches({ processes: [], cwd: root });
     expect(result.targets.map((target) => target.tool)).toEqual(
       expect.arrayContaining([
         "nx",
@@ -125,6 +129,7 @@ describe("project detection", () => {
   it("supports global and all scope options with package manager filters", async () => {
     const root = await project();
     const result = await detectCaches({
+      processes: [],
       cwd: root,
       scope: "global",
       packageManagers: ["pnpm"],

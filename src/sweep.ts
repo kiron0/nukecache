@@ -1,36 +1,34 @@
 import { readdir } from "node:fs/promises";
-import type { Dirent } from "node:fs";
-import { join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 import { detectCaches } from "./detect";
-import type { CacheTarget, DetectionResult, NukecacheConfig } from "./types";
-
-const ROOT_MARKERS = new Set([
-  "package.json",
-  "pnpm-workspace.yaml",
-  "pnpm-lock.yaml",
-  "package-lock.json",
-  "yarn.lock",
-  "bun.lock",
-  "bun.lockb",
-]);
+import { mapWithConcurrency } from "./filesystem/concurrency";
+import { isWithin } from "./filesystem/paths";
+import { listToolProcesses, type ToolProcess } from "./process/active";
+import { assertDirectory, ROOT_MARKERS } from "./project/root";
+import type { CacheTarget, DetectionResult, DetectionWarning } from "./types";
 
 const MAX_DEPTH = 6;
+const DIRECTORY_CONCURRENCY = 32;
+const PROJECT_CONCURRENCY = 4;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const PRUNE_DIRS = new Set([
-  ".git",
-  "node_modules",
-  ".pnpm-store",
-  ".yarn",
-  ".cache",
-  "dist",
+  "Pods",
+  "bower_components",
   "build",
   "coverage",
-  ".turbo",
-  ".next",
-  ".vite",
-  ".nuxt",
+  "dist",
+  "node_modules",
+  "venv",
 ]);
+
+const SYSTEM_DIRS = new Set(
+  ["Library", "AppData"].map((name) => join(homedir(), name)),
+);
+
+export type SweepTarget = CacheTarget & { projectRoot: string };
 
 export interface SweepProjectResult {
   root: string;
@@ -39,8 +37,11 @@ export interface SweepProjectResult {
 
 export interface SweepResult {
   baseDir: string;
+  scannedProjects: number;
   projects: SweepProjectResult[];
-  allTargets: Array<CacheTarget & { projectRoot: string }>;
+  skipped: Array<{ root: string; reason: string }>;
+  warnings: DetectionWarning[];
+  allTargets: SweepTarget[];
   totalBytes: number;
 }
 
@@ -48,87 +49,139 @@ export async function sweep(
   baseDir: string,
   options: {
     days?: number;
-    config?: NukecacheConfig;
-    onProject?: (root: string) => void;
+    ignore?: string[];
+    processes?: readonly ToolProcess[];
   } = {},
 ): Promise<SweepResult> {
   const resolved = resolve(baseDir);
-  const roots = await findProjectRoots(resolved, 0);
-
-  const projects: SweepProjectResult[] = [];
-
-  await Promise.all(
-    roots.map(async (root) => {
-      try {
-        options.onProject?.(root);
-        const detection = await detectCaches({
-          cwd: root,
-          config: options.config ?? {},
-          scope: "project",
-          ...(options.days !== undefined ? {} : {}),
-        });
-        if (detection.targets.length > 0) {
-          projects.push({ root, detection });
-        }
-      } catch {
-        // Skip unreadable projects silently.
-      }
-    }),
-  );
-
-  projects.sort(
-    (a, b) => totalSize(b.detection.targets) - totalSize(a.detection.targets),
-  );
+  await assertDirectory(resolved, "Sweep target");
+  const roots = await findProjectRoots(resolved);
+  const nestedRoots = new Set(roots);
+  const warnings: DetectionWarning[] = [];
+  const processes =
+    options.processes ??
+    (await listToolProcesses().catch(() => {
+      warnings.push({
+        tool: "processes",
+        message:
+          "Running tools could not be checked, so caches in use are not detected",
+      });
+      return [];
+    }));
 
   const cutoff =
-    options.days !== undefined
-      ? Date.now() - options.days * 24 * 60 * 60 * 1000
-      : undefined;
+    options.days === undefined
+      ? Number.POSITIVE_INFINITY
+      : Date.now() - options.days * DAY_MS;
+  const skipped: SweepResult["skipped"] = [];
+  const detected = (
+    await mapWithConcurrency(roots, PROJECT_CONCURRENCY, async (root) => {
+      try {
+        const detection = await detectCaches({
+          cwd: root,
+          scope: "project",
+          nestedRoots,
+          processes,
+          ...(options.ignore ? { ignore: options.ignore } : {}),
+        });
+        return [{ root, detection }];
+      } catch (error) {
+        skipped.push({
+          root,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+        return [];
+      }
+    })
+  ).flat();
 
-  const allTargets: Array<CacheTarget & { projectRoot: string }> = projects
-    .flatMap((p) =>
-      p.detection.targets
-        .filter((t) => cutoff === undefined || t.modifiedAt <= cutoff)
-        .map((t) => ({ ...t, projectRoot: p.root })),
+  const containers = ancestorPaths(
+    resolved,
+    detected.flatMap(({ detection }) =>
+      detection.targets.map(({ absolutePath }) => absolutePath),
+    ),
+  );
+  const projects = detected
+    .map(({ root, detection }) => ({
+      root,
+      detection: {
+        ...detection,
+        targets: detection.targets.filter(
+          (target) =>
+            target.modifiedAt <= cutoff && !containers.has(target.absolutePath),
+        ),
+      },
+    }))
+    .filter(({ detection }) => detection.targets.length > 0)
+    .sort(
+      (left, right) =>
+        totalSize(right.detection.targets) - totalSize(left.detection.targets),
+    );
+  const allTargets = projects
+    .flatMap(({ root, detection }) =>
+      detection.targets.map((target) => ({ ...target, projectRoot: root })),
     )
-    .sort((a, b) => b.size - a.size);
+    .sort((left, right) => right.size - left.size);
 
-  const totalBytes = allTargets.reduce((sum, t) => sum + t.size, 0);
-
-  return { baseDir: resolved, projects, allTargets, totalBytes };
+  return {
+    baseDir: resolved,
+    scannedProjects: roots.length,
+    projects,
+    skipped,
+    warnings,
+    allTargets,
+    totalBytes: totalSize(allTargets),
+  };
 }
 
-async function findProjectRoots(dir: string, depth: number): Promise<string[]> {
-  if (depth > MAX_DEPTH) return [];
-
-  let entries: Dirent<string>[];
-  try {
-    entries = await readdir(dir, {
-      withFileTypes: true,
-      encoding: "utf8",
-    });
-  } catch {
-    return [];
+export async function findProjectRoots(baseDir: string): Promise<string[]> {
+  const roots: string[] = [];
+  let directories = [baseDir];
+  for (let depth = 0; depth <= MAX_DEPTH && directories.length > 0; depth++) {
+    const children = await mapWithConcurrency(
+      directories,
+      DIRECTORY_CONCURRENCY,
+      async (directory) => {
+        const entries = await readdir(directory, { withFileTypes: true }).catch(
+          () => [],
+        );
+        const names = new Set(entries.map(({ name }) => name));
+        if (ROOT_MARKERS.some((marker) => names.has(marker)))
+          roots.push(directory);
+        return entries
+          .filter(
+            (entry) =>
+              entry.isDirectory() &&
+              !entry.name.startsWith(".") &&
+              !PRUNE_DIRS.has(entry.name),
+          )
+          .map((entry) => join(directory, entry.name))
+          .filter((path) => !isSystemDirectory(path, baseDir));
+      },
+    );
+    directories = children.flat();
   }
-
-  const names = new Set(entries.map((e) => e.name));
-  const isRoot = [...ROOT_MARKERS].some((m) => names.has(m));
-
-  if (isRoot) {
-    return [dir];
-  }
-
-  const subdirs = entries.filter(
-    (e) =>
-      e.isDirectory() && !PRUNE_DIRS.has(e.name) && !e.name.startsWith("."),
-  );
-
-  const nested = await Promise.all(
-    subdirs.map((e) => findProjectRoots(join(dir, e.name), depth + 1)),
-  );
-  return nested.flat();
+  return roots.sort();
 }
 
-function totalSize(targets: CacheTarget[]): number {
-  return targets.reduce((sum, t) => sum + t.size, 0);
+function ancestorPaths(baseDir: string, paths: readonly string[]): Set<string> {
+  const ancestors = new Set<string>();
+  for (const path of paths) {
+    let current = dirname(path);
+    while (current !== baseDir && !ancestors.has(current)) {
+      ancestors.add(current);
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  return ancestors;
+}
+
+function isSystemDirectory(path: string, baseDir: string): boolean {
+  return SYSTEM_DIRS.has(path) && !isWithin(path, baseDir);
+}
+
+function totalSize(targets: readonly CacheTarget[]): number {
+  return targets.reduce((sum, target) => sum + target.size, 0);
 }

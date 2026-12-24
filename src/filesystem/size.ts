@@ -2,16 +2,25 @@ import { lstat, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
 import { mapWithConcurrency } from "./concurrency";
+import { isInaccessibleError } from "./exists";
 
 const FILESYSTEM_CONCURRENCY = 128;
 
+export interface PathMeasurement {
+  size: number;
+  modifiedAt: number;
+}
+
 export async function calculateSize(path: string): Promise<number> {
+  return (await measurePath(path)).size;
+}
+
+export async function measurePath(path: string): Promise<PathMeasurement> {
   const details = await lstat(path);
-  if (!details.isDirectory() || details.isSymbolicLink()) return details.size;
+  const measurement = { size: details.size, modifiedAt: details.mtimeMs };
+  if (!details.isDirectory()) return measurement;
 
-  let total = details.size;
   let directories = [path];
-
   while (directories.length > 0) {
     const batches = await mapWithConcurrency(
       directories,
@@ -22,32 +31,29 @@ export async function calculateSize(path: string): Promise<number> {
             join(directory, name),
           );
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+          if (isInaccessibleError(error)) return [];
           throw error;
         }
       },
     );
-    const paths = batches.flat();
     const nextDirectories: string[] = [];
-    const sizes = await mapWithConcurrency(
-      paths,
+    await mapWithConcurrency(
+      batches.flat(),
       FILESYSTEM_CONCURRENCY,
       async (entryPath) => {
         try {
-          const entryDetails = await lstat(entryPath);
-          if (entryDetails.isDirectory() && !entryDetails.isSymbolicLink()) {
-            nextDirectories.push(entryPath);
-          }
-          return entryDetails.size;
+          const entry = await lstat(entryPath);
+          if (entry.isDirectory()) nextDirectories.push(entryPath);
+          measurement.size += entry.size;
+          if (entry.mtimeMs > measurement.modifiedAt)
+            measurement.modifiedAt = entry.mtimeMs;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
-          throw error;
+          if (!isInaccessibleError(error)) throw error;
         }
       },
     );
-    total += sizes.reduce((sum, size) => sum + size, 0);
     directories = nextDirectories;
   }
 
-  return total;
+  return measurement;
 }

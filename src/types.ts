@@ -1,3 +1,5 @@
+import type { ToolProcess } from "./process/active";
+
 export type CacheScope = "project" | "global";
 export type DetectionScope = CacheScope | "all";
 export type PackageManager = "npm" | "pnpm" | "yarn" | "bun";
@@ -15,6 +17,7 @@ export interface ProjectContext {
   cwd: string;
   root: string;
   packageJson?: Record<string, unknown>;
+  nestedRoots?: ReadonlySet<string>;
 }
 
 export interface CacheCandidate {
@@ -38,6 +41,7 @@ export interface CacheTarget extends CacheCandidate {
   symlink: boolean;
   exists: true;
   activeProcess?: { pid: number; command: string };
+  unsafeReason?: string;
 }
 
 export interface CacheDetector {
@@ -78,6 +82,8 @@ export interface DetectOptions {
   config?: NukecacheConfig;
   scope?: DetectionScope;
   packageManagers?: PackageManager[];
+  nestedRoots?: ReadonlySet<string>;
+  processes?: readonly ToolProcess[];
 }
 
 export interface DetectionWarning {

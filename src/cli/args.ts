@@ -72,6 +72,7 @@ export interface CliArgs {
   limit?: number;
   minAge?: number;
   noUpdateCheck: boolean;
+  orphaned: boolean;
   project: boolean;
   reclaimTarget?: string;
   safe: boolean;
@@ -93,6 +94,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     ignore: [],
     json: false,
     noUpdateCheck: false,
+    orphaned: false,
     project: false,
     safe: false,
     version: false,
@@ -195,7 +197,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
         args.noUpdateCheck = true;
         break;
       case "--orphaned":
-        args.command = "orphaned";
+        args.orphaned = true;
         break;
       case "--project":
         args.project = true;
@@ -242,6 +244,26 @@ export function parseCliArgs(argv: string[]): CliArgs {
     (args.dryRun || args.yes || args.all || args.safe)
   ) {
     throw new Error("check-update does not accept cleanup flags");
+  }
+  if (args.orphaned) {
+    if (args.command === "list") args.dryRun = true;
+    else if (args.command !== "clean" && args.command !== "orphaned") {
+      throw new Error("--orphaned is only valid with list or clean");
+    }
+    args.command = "orphaned";
+  }
+  if (args.command === "sweep" && args.yes) {
+    throw new Error(
+      "sweep does not accept --yes; it always asks which caches to delete",
+    );
+  }
+  if (
+    args.global &&
+    (args.command === "sweep" ||
+      args.command === "reclaim" ||
+      args.command === "orphaned")
+  ) {
+    throw new Error(`${args.command} works on project caches only`);
   }
   if (args.command === "explain" && !args.explainTarget) {
     throw new Error("explain requires a cache ID, tool, name, or path");

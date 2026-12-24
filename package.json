@@ -1,6 +1,6 @@
 {
   "name": "nukecache",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Detect, inspect, and safely clear development caches from one CLI.",
   "type": "module",
   "bin": {
@@ -19,20 +19,20 @@
   "author": "Toufiq Hasan Kiron",
   "repository": {
     "type": "git",
-    "url": "https://github.com/kiron0/nukecache"
+    "url": "git+https://github.com/kiron0/nukecache.git"
   },
   "bugs": {
     "url": "https://github.com/kiron0/nukecache/issues"
   },
   "homepage": "https://nukecache.js.org",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.12.0"
   },
   "packageManager": "npm@11.19.1",
   "scripts": {
     "build": "tsup",
     "build:watch": "tsup --watch",
-    "check": "npm run format && npm run format:check && npm run lint && npm run typecheck && npm run test:coverage && npm run build",
+    "check": "npm run format:check && npm run lint && npm run typecheck && npm run test:coverage && npm run build",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "lint": "eslint .",
@@ -50,7 +50,7 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^22.20.4",
-    "@vitest/coverage-v8": "^4.1.11",
+    "@vitest/coverage-v8": "^4.1.12",
     "eslint": "^10.11.0",
     "globals": "^17.12.0",
     "jiti": "^2.7.0",
@@ -59,7 +59,7 @@
     "tsup": "^8.5.1",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.70.1",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   },
   "keywords": [
     "cache",

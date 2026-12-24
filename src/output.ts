@@ -8,7 +8,13 @@ import type {
   DetectionWarning,
 } from "./types";
 
+export const NOT_SELECTED = "Not selected";
+
 const UNITS = ["B", "KB", "MB", "GB", "TB"] as const;
+
+export function printable(value: string): string {
+  return value.replace(/[\p{Cc}\u2028-\u202e\u2066-\u2069]/gu, "\uFFFD");
+}
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0)
@@ -22,7 +28,11 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatTarget(target: CacheTarget): string {
-  const flags = [target.safety, target.trackedByGit ? "tracked" : undefined]
+  const flags = [
+    target.safety,
+    target.trackedByGit ? "tracked" : undefined,
+    target.activeProcess ? "in use" : undefined,
+  ]
     .filter(Boolean)
     .join(", ");
   return [
@@ -33,7 +43,9 @@ export function formatTarget(target: CacheTarget): string {
     `  Created by: ${target.tool}`,
     `  Purpose: ${target.description}`,
     `  Effect: ${target.consequences.join(" ")}`,
-  ].join("\n");
+  ]
+    .map(printable)
+    .join("\n");
 }
 
 export function formatLargest(targets: CacheTarget[], limit: number): string {
@@ -42,8 +54,8 @@ export function formatLargest(targets: CacheTarget[], limit: number): string {
     .slice(0, limit);
   if (largest.length === 0) return "No supported development caches found.";
   const lines = largest.flatMap((target, index) => [
-    `${index + 1}. ${target.name}  ${formatBytes(target.size)}`,
-    `   ${target.path} · ${target.scope} · ${target.safety}`,
+    `${index + 1}. ${printable(target.name)}  ${formatBytes(target.size)}`,
+    `   ${printable(target.path)} · ${target.scope} · ${target.safety}`,
   ]);
   const total = largest.reduce((sum, target) => sum + target.size, 0);
   return `Largest caches\n\n${lines.join("\n")}\n\nShown: ${formatBytes(total)}`;
@@ -55,7 +67,7 @@ export function formatOld(targets: CacheTarget[], days: number): string {
   }
   return `Caches unchanged for at least ${days} days\n\n${targets
     .map(formatTarget)
-    .join("\n\n")}\n\nAge uses cache path timestamps.`;
+    .join("\n\n")}\n\nAge uses the newest file inside each cache.`;
 }
 
 export function formatList(targets: CacheTarget[]): string {
@@ -101,12 +113,14 @@ export function formatProjectSummary(detection: DetectionResult): string {
     `Caches:   ${detection.targets.length} found · ${formatBytes(totalBytes)} total (${formatBytes(safeBytes)} safe to clean)`,
   );
 
-  return lines.join("\n");
+  return lines.map(printable).join("\n");
 }
 
 export function formatWarnings(warnings: DetectionWarning[]): string {
   return warnings
-    .map((warning) => `Warning (${warning.tool}): ${warning.message}`)
+    .map((warning) =>
+      printable(`Warning (${warning.tool}): ${warning.message}`),
+    )
     .join("\n");
 }
 
@@ -133,7 +147,7 @@ export function formatPlan(plan: CleanupPlan): string {
         const method = item.target.cleanup
           ? `  [${item.target.cleanup.command} native cleanup]`
           : "";
-        return `  ${item.target.path}  ${formatBytes(item.target.size)}${method}`;
+        return `  ${printable(item.target.path)}  ${formatBytes(item.target.size)}${method}`;
       }),
     );
   }
@@ -141,7 +155,8 @@ export function formatPlan(plan: CleanupPlan): string {
     lines.push("", "SKIP:");
     lines.push(
       ...skipped.map(
-        (item) => `  ${item.target.path}  ${item.reason ?? "Skipped"}`,
+        (item) =>
+          `  ${printable(item.target.path)}  ${printable(item.reason ?? "Skipped")}`,
       ),
     );
   }
@@ -155,7 +170,7 @@ export function formatResult(result: CleanupResult): string {
     lines.push("Removed:");
     lines.push(
       ...result.removed.map(
-        (item) => `  ${item.path}  ${formatBytes(item.bytesFreed)}`,
+        (item) => `  ${printable(item.path)}  ${formatBytes(item.bytesFreed)}`,
       ),
     );
   } else {
@@ -163,7 +178,22 @@ export function formatResult(result: CleanupResult): string {
   }
   if (result.failed.length > 0) {
     lines.push("", "Failed:");
-    lines.push(...result.failed.map((item) => `  ${item.path}  ${item.error}`));
+    lines.push(
+      ...result.failed.map(
+        (item) => `  ${printable(item.path)}  ${printable(item.error)}`,
+      ),
+    );
+  }
+  const skipped = result.skipped.filter(
+    ({ reason }) => reason !== NOT_SELECTED,
+  );
+  if (skipped.length > 0) {
+    lines.push("", "Skipped:");
+    lines.push(
+      ...skipped.map(
+        (item) => `  ${printable(item.path)}  ${printable(item.reason)}`,
+      ),
+    );
   }
   lines.push("", `Freed: ${formatBytes(result.bytesFreed)}`);
   return lines.join("\n");
@@ -258,12 +288,17 @@ export function formatReclaimPlan(
     ...rows,
     "",
     `Estimated: ${formatBytes(estimated)}`,
+    ...(estimated < targetBytes
+      ? [
+          `Short by ${formatBytes(targetBytes - estimated)}: nothing else is safe to remove.`,
+        ]
+      : []),
   ].join("\n");
 }
 
 function truncate(value: string, max: number): string {
-  if (value.length <= max) return value;
-  return `\u2026${value.slice(-(max - 1))}`;
+  const text = printable(value);
+  return text.length <= max ? text : `\u2026${text.slice(-(max - 1))}`;
 }
 
 export function formatOrphaned(

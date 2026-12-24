@@ -47,7 +47,7 @@ describe("output", () => {
     expect(sortedLargest).toContain("2. Small cache");
     expect(formatLargest([target], 1)).toContain("1. Vite cache");
     expect(formatLargest([], 5)).toBe("No supported development caches found.");
-    expect(formatOld([target], 1)).toContain("Age uses cache path timestamps");
+    expect(formatOld([target], 1)).toContain("Age uses the newest file");
     expect(formatOld([], 1)).toContain("No caches unchanged");
     expect(
       formatWarnings([{ tool: "npm", message: "command timed out" }]),

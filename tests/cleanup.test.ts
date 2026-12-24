@@ -33,7 +33,7 @@ describe("cleanup", () => {
     await mkdir(cache, { recursive: true });
     await writeFile(join(cache, "entry"), "cached");
 
-    const detection = await detectCaches({ cwd: root });
+    const detection = await detectCaches({ processes: [], cwd: root });
     const plan = createCleanupPlan(root, detection.targets);
     const result = await executeCleanup(plan);
 
@@ -280,6 +280,7 @@ describe("cleanup", () => {
       await symlink(outside, link);
 
       const detection = await detectCaches({
+        processes: [],
         cwd: root,
         config: { include: [".custom-cache"] },
       });

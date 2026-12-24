@@ -4,96 +4,69 @@ import { tryParseBytes } from "./reclaim";
 export interface DockerDiskUsage {
   buildCacheSize: number;
   buildCacheReclaimable: number;
-  raw: string;
 }
 
-export interface DockerPruneResult {
-  reclaimedBytes: number;
-  raw: string;
+const DOCKER_UNIT_BASE = 1000;
+
+async function docker(args: string[], timeout: number): Promise<string> {
+  const { stdout } = await execFileAsync("docker", args, {
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+    timeout,
+    windowsHide: true,
+  });
+  return stdout;
 }
 
 export async function getDockerDiskUsage(): Promise<DockerDiskUsage> {
-  const { stdout } = await execFileAsync(
-    "docker",
-    ["system", "df", "--format", "{{json .}}"],
-    {
-      encoding: "utf8",
-      timeout: 15_000,
-      shell: process.platform === "win32",
-    },
-  ).catch(() => {
-    return execFileAsync("docker", ["system", "df"], {
-      encoding: "utf8",
-      timeout: 15_000,
-      shell: process.platform === "win32",
-    });
-  });
-
-  return parseDf(stdout);
+  const usage = parseDockerUsage(
+    await docker(["system", "df", "--format", "{{json .}}"], 60_000),
+  );
+  if (!usage) throw new Error("Docker did not report its build cache size");
+  return usage;
 }
 
-export async function pruneDockerBuildCache(
-  force = true,
-): Promise<DockerPruneResult> {
-  const args = ["builder", "prune"];
-  if (force) args.push("--force");
-
-  const { stdout } = await execFileAsync("docker", args, {
-    encoding: "utf8",
-    timeout: 5 * 60_000,
-    shell: process.platform === "win32",
-  });
-
-  const reclaimedBytes = parseReclaimedBytes(stdout);
-  return { reclaimedBytes, raw: stdout };
+export async function pruneDockerBuildCache(): Promise<number> {
+  return parseReclaimedBytes(
+    await docker(["builder", "prune", "--force"], 10 * 60_000),
+  );
 }
 
 export async function isDockerAvailable(): Promise<boolean> {
   try {
-    await execFileAsync("docker", ["info", "--format", "{{.ServerVersion}}"], {
-      encoding: "utf8",
-      timeout: 5_000,
-      shell: process.platform === "win32",
-    });
+    await docker(["info", "--format", "{{.ServerVersion}}"], 10_000);
     return true;
   } catch {
     return false;
   }
 }
 
-function parseDf(output: string): DockerDiskUsage {
-  let buildCacheSize = 0;
-  let buildCacheReclaimable = 0;
-
-  const lines = output.trim().split("\n");
-
-  for (const line of lines) {
+export function parseDockerUsage(output: string): DockerDiskUsage | undefined {
+  for (const line of output.split("\n").filter((entry) => entry.trim())) {
+    let entry: Record<string, unknown>;
     try {
-      const obj = JSON.parse(line) as Record<string, unknown>;
-      const type = typeof obj["Type"] === "string" ? obj["Type"] : "";
-      if (type === "Build Cache") {
-        buildCacheSize =
-          tryParseBytes(typeof obj["Size"] === "string" ? obj["Size"] : "0") ??
-          0;
-        const recStr =
-          typeof obj["Reclaimable"] === "string" ? obj["Reclaimable"] : "0";
-        buildCacheReclaimable = tryParseBytes(recStr.split(" ")[0] ?? "0") ?? 0;
-      }
+      entry = JSON.parse(line) as Record<string, unknown>;
     } catch {
-      if (/build\s+cache/i.test(line)) {
-        const tokens = line.trim().split(/\s{2,}/);
-        buildCacheSize = tryParseBytes(tokens[2] ?? "0") ?? 0;
-        buildCacheReclaimable =
-          tryParseBytes((tokens[3] ?? "0").split(" ")[0] ?? "0") ?? 0;
-      }
+      continue;
+    }
+    if (entry.Type === "Build Cache") {
+      return {
+        buildCacheSize: parseDockerBytes(entry.Size),
+        buildCacheReclaimable: parseDockerBytes(entry.Reclaimable),
+      };
     }
   }
-
-  return { buildCacheSize, buildCacheReclaimable, raw: output };
+  return undefined;
 }
 
-function parseReclaimedBytes(output: string): number {
-  const match = output.match(/Total reclaimed space:\s*([\d.]+\s*\w+)/i);
-  if (!match) return 0;
-  return tryParseBytes(match[1]?.trim() ?? "0") ?? 0;
+export function parseReclaimedBytes(output: string): number {
+  const match = /^Total(?: reclaimed space)?:\s*([\d.]+\s*[a-z]+)/imu.exec(
+    output,
+  );
+  return parseDockerBytes(match?.[1]);
+}
+
+function parseDockerBytes(value: unknown): number {
+  if (typeof value !== "string") return 0;
+  return tryParseBytes(value.replace(/\s*\(.*$/u, ""), DOCKER_UNIT_BASE) ?? 0;
 }
