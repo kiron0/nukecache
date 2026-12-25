@@ -35,34 +35,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         node: [22, 24]
         include:
           - os: ubuntu-latest
             node: 20
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ matrix.node }}
-          cache: npm
-      - run: npm ci
-      - run: npm test
-      - run: npm run build
-      - run: node dist/cli.js --version
-      - run: node dist/cli.js --dry-run --no-update-check
-
-  macos:
-    name: Test on macos-latest with Node ${{ matrix.node }}
-    if: ${{ vars.RUN_MACOS_TESTS == 'true' }}
-    runs-on: macos-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        node: [22, 24]
     steps:
       - uses: actions/checkout@v7
         with:
